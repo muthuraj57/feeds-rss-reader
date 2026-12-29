@@ -60,6 +60,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
@@ -82,6 +83,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -108,9 +111,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -255,18 +262,37 @@ private fun ReaderScreen(vm: ReaderViewModel) {
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val snackbar = remember { SnackbarHostState() }
     val listState = rememberLazyListState()
+    val hnListState = rememberLazyListState()       // here, so the place is kept behind the comments screen
     var menuOpen by remember { mutableStateOf(false) }
     var confirmAllRead by rememberSaveable { mutableStateOf(false) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var showAdd by rememberSaveable { mutableStateOf(false) }
     var showInterests by rememberSaveable { mutableStateOf(false) }
     var manageFeedId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var tab by rememberSaveable { mutableStateOf(TAB_FEEDS) }      // bottom bar: the feeds, or the Hacker News page
     // the Hacker News discussion being read: story number, title, article address ("" = none)
     var hn by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
     val openDiscussion: (Post, Long?) -> Boolean = { post, id ->
         if (id != null) hn = arrayListOf(id.toString(), post.title.take(300), post.link ?: "")
         id != null
     }
+    val openPost: (Post) -> Unit = { post ->
+        // a Hacker News text post (Ask HN, ...) is its own discussion
+        val hnId = HackerNews.itemId(post.link ?: post.comments)
+        val opened = if (hnId != null) openDiscussion(post, hnId)
+        else openInAppBrowser(context, post.link ?: post.comments)
+        if (opened) {
+            vm.setRead(post, true)
+            vm.opened(post)
+        }
+    }
+    val openComments: (Post) -> Unit = { post ->
+        if (openDiscussion(post, HackerNews.itemId(post.comments)) || openInAppBrowser(context, post.comments)) {
+            vm.setRead(post, true)
+            vm.opened(post)
+        }
+    }
+    val tabs: @Composable () -> Unit = { TabBar(tab) { tab = it } }
 
     var confirmAbove by remember { mutableStateOf<Pair<Long, Int>?>(null) }     // post id, how many
     // the list with its day headers, rebuilt only when the posts (or the day) change
@@ -275,7 +301,8 @@ private fun ReaderScreen(vm: ReaderViewModel) {
     val rows = remember(vm.posts, today, byDay) { listRows(context, vm.posts, byDay) }
 
     BackHandler(enabled = drawer.isOpen) { scope.launch { drawer.close() } }
-    BackHandler(enabled = !drawer.isOpen && vm.selection != Selection.All) { vm.select(Selection.All) }
+    BackHandler(enabled = tab == TAB_FEEDS && !drawer.isOpen && vm.selection != Selection.All) { vm.select(Selection.All) }
+    BackHandler(enabled = tab == TAB_HN) { tab = TAB_FEEDS }       // back leaves the app from the feeds only
 
     // one long-lived collector: an effect keyed on the message would cancel its own snackbar when it clears it
     LaunchedEffect(Unit) {
@@ -299,7 +326,10 @@ private fun ReaderScreen(vm: ReaderViewModel) {
             total > 0 && last > 0 && last >= total - 10
         }
     }
-    LaunchedEffect(nearEnd, vm.posts.size, vm.loading) { if (nearEnd && vm.posts.isNotEmpty()) vm.loadMore() }
+    LaunchedEffect(nearEnd, vm.posts.size, vm.loading, tab) {
+        // only while the Feeds list is on screen: its scroll position is stale otherwise
+        if (tab == TAB_FEEDS && nearEnd && vm.posts.isNotEmpty()) vm.loadMore()
+    }
 
     hn?.let { open ->
         HnScreen(
@@ -313,7 +343,10 @@ private fun ReaderScreen(vm: ReaderViewModel) {
         return
     }
 
-    ModalNavigationDrawer(
+    if (tab == TAB_HN) HnTab(
+        vm, snackbar, tabs, hnListState, onOpen = openPost, onComments = openComments,
+        onShare = { share(context, it) },
+    ) else ModalNavigationDrawer(
         drawerState = drawer,
         drawerContent = {
             ModalDrawerSheet {
@@ -330,6 +363,7 @@ private fun ReaderScreen(vm: ReaderViewModel) {
     ) {
         Scaffold(
             snackbarHost = { SnackbarHost(snackbar) },
+            bottomBar = tabs,
             topBar = {
                 TopAppBar(
                     title = { Row(verticalAlignment = Alignment.CenterVertically) {
@@ -421,16 +455,7 @@ private fun ReaderScreen(vm: ReaderViewModel) {
                             if (post == null) DayHeader(row.label) else PostRow(
                                 post = post, feed = vm.feed(post.feedId), icons = vm.icons,
                                 showFeedName = vm.selection !is Selection.OneFeed,
-                                onOpen = {
-                                    // a Hacker News text post (Ask HN, ...) is its own discussion
-                                    val hnId = HackerNews.itemId(post.link ?: post.comments)
-                                    val opened = if (hnId != null) openDiscussion(post, hnId)
-                                    else openInAppBrowser(context, post.link ?: post.comments)
-                                    if (opened) {
-                                        vm.setRead(post, true)
-                                        vm.opened(post)
-                                    }
-                                },
+                                onOpen = { openPost(post) },
                                 onRead = { vm.setRead(post, !post.read) },
                                 onReadAbove = {
                                     val n = vm.unreadUpTo(post)
@@ -438,12 +463,7 @@ private fun ReaderScreen(vm: ReaderViewModel) {
                                 },
                                 onStar = { vm.toggleStar(post) },
                                 onSummary = if (vm.canSummarise && post.link != null) ({ vm.summarise(post) }) else null,
-                                onComments = {
-                                    if (openDiscussion(post, HackerNews.itemId(post.comments)) || openInAppBrowser(context, post.comments)) {
-                                        vm.setRead(post, true)
-                                        vm.opened(post)
-                                    }
-                                },
+                                onComments = { openComments(post) },
                                 onShare = { share(context, post) },
                             )
                         }
@@ -505,6 +525,191 @@ private fun ReaderScreen(vm: ReaderViewModel) {
     }
 }
 
+private const val TAB_FEEDS = 0
+private const val TAB_HN = 1
+
+@Composable
+private fun TabBar(tab: Int, onTab: (Int) -> Unit) {
+    NavigationBar {
+        NavigationBarItem(
+            selected = tab == TAB_FEEDS, onClick = { onTab(TAB_FEEDS) }, label = { Text("Feeds") },
+            icon = { Icon(Icons.AutoMirrored.Filled.List, contentDescription = null) },
+        )
+        NavigationBarItem(
+            selected = tab == TAB_HN, onClick = { onTab(TAB_HN) }, label = { Text("Hacker News") },
+            icon = { Text("Y", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.titleMedium) },
+        )
+    }
+}
+
+/** The Hacker News front page as the server last read it: the stories in the site's order, like the site. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HnTab(
+    vm: ReaderViewModel, snackbar: SnackbarHostState, tabs: @Composable () -> Unit, listState: androidx.compose.foundation.lazy.LazyListState,
+    onOpen: (Post) -> Unit, onComments: (Post) -> Unit, onShare: (Post) -> Unit,
+) {
+    // when the tab is opened and when the app comes back to it: reloads what is older than 5 minutes
+    LifecycleResumeEffect(Unit) {
+        vm.hnShown()
+        onPauseOrDispose { }
+    }
+    val info = vm.hnInfo
+    Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
+        bottomBar = tabs,
+        topBar = {
+            TopAppBar(title = {
+                Column {
+                    Text("Hacker News", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val failing = info != null && info.fails >= 3
+                    val note = when {
+                        vm.hnChecking -> "Checking for changes…"
+                        info == null || info.polled <= 0 -> null
+                        failing -> "Not updating · last read ${age(info.polled)}"
+                        else -> "Updated ${age(info.polled)}"
+                    }
+                    if (note != null) Text(
+                        note, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        color = if (failing && !vm.hnChecking) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            })
+        },
+    ) { padding ->
+        PullToRefreshBox(
+            isRefreshing = vm.hnLoading,
+            onRefresh = { vm.loadHn() },
+            modifier = Modifier.padding(padding).fillMaxSize(),
+        ) {
+            val err = vm.hnError
+            val posts = vm.hnPosts
+            when {
+                err != null && posts.isEmpty() -> CenterMessage(err, "Try again") { vm.loadHn() }
+                posts.isEmpty() && (vm.hnLoading || vm.hnSupported == null) -> Box(Modifier.fillMaxSize(), Alignment.Center) {
+                    CircularProgressIndicator()
+                }
+                posts.isEmpty() -> CenterMessage(
+                    when {
+                        vm.hnSupported == false ->
+                            "The server doesn't provide the Hacker News front page yet. It needs a newer version."
+                        info == null ->
+                            "The server has no Hacker News feed. Add news.ycombinator.com under Feeds to see its " +
+                                "front page here."
+                        info.error != null -> "The server couldn't read Hacker News (${info.error})."
+                        else -> "The server hasn't read the front page yet."
+                    },
+                    if (vm.hnSupported == false) null else "Try again",
+                ) { vm.loadHn() }
+                else -> LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+                    if (err != null) item(key = "error") {
+                        Text(
+                            err, color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                    }
+                    items(posts, key = { it.id }) { post ->
+                        HnRow(
+                            post = post, accent = feedColor(vm.feed(post.feedId), vm.icons),
+                            onOpen = { onOpen(post) }, onComments = { onComments(post) },
+                            onRead = { vm.setRead(post, !post.read) }, onStar = { vm.toggleStar(post) },
+                            onSummary = if (vm.canSummarise && post.link != null) ({ vm.summarise(post) }) else null,
+                            onShare = { onShare(post) },
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * One story as on the site: its place, the title with the linked site, then points, age and the comments.
+ * Tap opens the article, "comments" the discussion, long-press a menu. Read stories are grey.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun HnRow(
+    post: Post, accent: Int, onOpen: () -> Unit, onComments: () -> Unit, onRead: () -> Unit, onStar: () -> Unit,
+    onSummary: (() -> Unit)?, onShare: () -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    val scheme = MaterialTheme.colorScheme
+    val tone = readable(accent, isDark(), scheme.surface.toArgb()).copy(alpha = if (post.read) 0.6f else 1f)
+    val titleColor = if (post.read) scheme.onSurface.copy(alpha = 0.45f) else scheme.onSurface
+    val subColor = scheme.onSurfaceVariant.copy(alpha = if (post.read) 0.5f else 1f)
+    val time = remember(post.published) { age(post.published) }
+    // a text post (Ask HN, ...) links to itself: no site to name
+    val site = remember(post.link) { if (HackerNews.itemId(post.link) != null) null else hostOf(post.link) }
+    Box {
+        Row(
+            Modifier.fillMaxWidth()
+                .combinedClickable(onClick = onOpen, onLongClickLabel = "More actions", onLongClick = { menu = true })
+                .semantics {
+                    customActions = listOf(
+                        CustomAccessibilityAction(if (post.read) "Mark as unread" else "Mark as read") { onRead(); true },
+                    )
+                }
+                .padding(start = 8.dp, end = 12.dp, top = 10.dp),
+        ) {
+            Text(
+                post.hnRank?.let { "$it." } ?: "", color = subColor, textAlign = TextAlign.End, maxLines = 1,
+                style = MaterialTheme.typography.titleMedium, modifier = Modifier.width(34.dp).padding(top = 1.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    buildAnnotatedString {
+                        append(post.title)
+                        if (site != null) withStyle(
+                            SpanStyle(color = subColor, fontSize = MaterialTheme.typography.labelMedium.fontSize,
+                                fontWeight = FontWeight.Normal),
+                        ) { append("  ($site)") }
+                    },
+                    color = titleColor, maxLines = 4, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = if (post.read) FontWeight.Normal else FontWeight.SemiBold,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val points = post.hnPoints?.let { if (it == 1) "1 point" else "$it points" }
+                    Text(
+                        listOfNotNull(points, time.ifBlank { null }).joinToString("  ·  "), color = subColor, maxLines = 1,
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                    if (post.starred) Icon(
+                        Icons.Filled.Star, contentDescription = "Starred", tint = tone,
+                        modifier = Modifier.padding(start = 6.dp).size(14.dp),
+                    )
+                    Text(
+                        when (val n = post.hnComments) {
+                            null -> "Comments"
+                            1 -> "1 comment"
+                            else -> "$n comments"
+                        },
+                        color = tone, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(start = 6.dp).clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onComments).padding(horizontal = 8.dp, vertical = 10.dp),
+                    )
+                    if (onSummary != null) Text(
+                        "Summary", color = tone, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable(onClick = onSummary)
+                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                    )
+                }
+            }
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            DropdownMenuItem(text = { Text(if (post.read) "Mark as unread" else "Mark as read") }, onClick = { menu = false; onRead() })
+            DropdownMenuItem(text = { Text(if (post.starred) "Remove star" else "Star") }, onClick = { menu = false; onStar() })
+            DropdownMenuItem(text = { Text("Open comments") }, onClick = { menu = false; onComments() })
+            if (onSummary != null) DropdownMenuItem(text = { Text("Summarise") }, onClick = { menu = false; onSummary() })
+            if (post.link != null) DropdownMenuItem(text = { Text("Share link") }, onClick = { menu = false; onShare() })
+        }
+    }
+}
+
 /** Picks up the outcome of a dialog action from the ViewModel (it survives the screen being rebuilt meanwhile). */
 @Composable
 private fun ActionOutcome(vm: ReaderViewModel, kind: String, onOk: () -> Unit, onError: (String) -> Unit) {
@@ -541,12 +746,19 @@ private fun SummarySheet(vm: ReaderViewModel, post: Post, onOpen: () -> Boolean)
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 24.dp)) {
-            Text(post.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(12.dp))
+            val context = LocalContext.current
             val text = vm.summaryText
             val error = vm.summaryError
+            // title and summary can be selected by a long press, to copy a part of them
+            androidx.compose.foundation.text.selection.SelectionContainer {
+                Column {
+                    Text(post.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(12.dp))
+                    if (text != null) Text(text, style = MaterialTheme.typography.bodyLarge)
+                }
+            }
             when {
-                text != null -> Text(text, style = MaterialTheme.typography.bodyLarge)
+                text != null -> Unit
                 error != null -> Text(error, color = MaterialTheme.colorScheme.error)
                 else -> Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -561,6 +773,16 @@ private fun SummarySheet(vm: ReaderViewModel, post: Post, onOpen: () -> Boolean)
                     color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f),
                 ) else Spacer(Modifier.weight(1f))
                 if (error != null) TextButton(onClick = { vm.summarise(post) }) { Text("Try again") }
+                if (text != null) TextButton(onClick = {
+                    val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+                    clipboard?.setPrimaryClip(
+                        android.content.ClipData.newPlainText("Summary", post.title + "\n\n" + text + "\n\n" + post.link),
+                    )
+                    // Android 13+ shows its own "copied" note
+                    if (android.os.Build.VERSION.SDK_INT < 33) {
+                        android.widget.Toast.makeText(context, "Summary copied", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }) { Text("Copy") }
                 TextButton(onClick = {
                     if (onOpen()) vm.setRead(post, true)
                     vm.closeSummary()

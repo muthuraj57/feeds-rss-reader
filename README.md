@@ -7,6 +7,10 @@ and an Android app that reads from it.
   per-host spacing, backoff), keeps read/star state, finds a site's feed from its address, serves a JSON API.
 - **App** (`android/`): Kotlin + Jetpack Compose. Unread list, per-feed colours and icons, in-app browser, add a
   feed by address or by sharing a page to the app, Hacker News comments screen.
+- **Hacker News tab**: subscribe to `https://news.ycombinator.com/rss` and its front page becomes a tab of its
+  own, like the site (rank, points, comment counts), instead of filling the unread list. The server reads the
+  30 front-page stories from the official Hacker News API every 10 minutes; they still take part in the rating
+  and the daily digest, and an unread story is marked read 3 days after it left the front page.
 - **Optional AI** (free Gemini API key): article summaries, a topic and an interest score for every post
   ("Sort by interest", Topics), and a daily digest of the best new posts.
 
@@ -62,6 +66,6 @@ settings file described in `android/server.properties.example`) into the APK so 
 
 ## Privacy
 
-The backend talks only to the sites you subscribe to and, if you set a key, to the Gemini API (article text,
-post titles and your interest text are sent to Google). The app talks to your backend and, for the comments
+The backend talks only to the sites you subscribe to (for the Hacker News front page: the official Hacker News
+API) and, if you set a key, to the Gemini API (article text, post titles and your interest text are sent to Google). The app talks to your backend and, for the comments
 screen, to the public Hacker News APIs.

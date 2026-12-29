@@ -11,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -47,6 +48,25 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
     var picksUnread by mutableStateOf(0); private set
     var picksDay by mutableStateOf<String?>(null); private set
     private var pickIds: Set<Long> = emptySet()
+
+    // ---- the Hacker News tab: the front page as the server last read it. Its own list, loading and error
+    // state; its stories are in none of the unread counters above (the server leaves them out there too).
+    var hnPosts by mutableStateOf(listOf<Post>()); private set
+    var hnLoading by mutableStateOf(false); private set
+    /** The server was asked to read the front page again; the list follows when it has. */
+    var hnChecking by mutableStateOf(false); private set
+    var hnError by mutableStateOf<String?>(null); private set
+    /** What the server said about its front page with the list on screen; null = none, or not loaded. */
+    var hnInfo by mutableStateOf<HnInfo?>(null); private set
+    /** false = the server is too old to have a front-page list; null = not asked yet. */
+    var hnSupported by mutableStateOf<Boolean?>(null); private set
+    /** Stand-in for the Hacker News feed (it is not in [feeds]), so its posts keep their look in the picks. */
+    private var hnFeed by mutableStateOf<Feed?>(null)
+    private var hnGeneration = 0
+    private var hnLoadedAt = 0L
+    private var hnBusy = false                          // a front-page request (or the wait for a new reading) runs
+    private val hnSinceLoad = HashMap<Long, Boolean>()  // read state set while it runs
+    private val hnStarsSinceLoad = HashMap<Long, Boolean>()     // ... and stars confirmed meanwhile
 
     /** The order of the list on screen: by interest (no day headers), decided when its first page was asked for. */
     var listByInterest by mutableStateOf(false); private set
@@ -141,6 +161,7 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
         picksUnread = list.picksUnread
         picksDay = list.picksDay
         pickIds = list.pickIds
+        hnFeed = list.hn?.feed
     }
 
     private fun wantsInterest(sel: Selection, rated: Boolean) =
@@ -148,7 +169,82 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
 
     private val feedMap by derivedStateOf { feeds.associateBy { it.id } }
 
-    fun feed(id: Long): Feed? = feedMap[id]
+    fun feed(id: Long): Feed? = feedMap[id] ?: hnFeed?.takeIf { it.id == id }
+
+    /** The Hacker News tab came on screen (or the app came back to it): reload what is older than 5 minutes. */
+    fun hnShown() {
+        if (!configured || hnBusy) return
+        if (hnLoadedAt == 0L || SystemClock.elapsedRealtime() - hnLoadedAt > 5 * 60 * 1000L) loadHn() else flush()
+    }
+
+    /**
+     * Loads the front page. The server reads Hacker News every 10 minutes by itself; if what it has is older than
+     * 5 minutes it is asked to read it now, and the list is replaced once more when that reading is in.
+     */
+    fun loadHn() {
+        val gen = ++hnGeneration
+        hnLoading = true
+        hnChecking = false
+        hnError = null
+        hnBusy = true
+        hnSinceLoad.clear()
+        hnStarsSinceLoad.clear()
+        viewModelScope.launch {
+            try {
+                flushNow()
+                val page = io { api.hnPosts() }
+                if (gen != hnGeneration) return@launch
+                takeHn(page)
+                hnLoading = false
+                val info = page.info ?: return@launch
+                if (page.now - info.polled <= 5 * 60) return@launch
+                val queued = try {
+                    io { api.refresh(info.feedId) }
+                } catch (e: ApiException) {
+                    0                       // the list is on screen; the next load asks again
+                }
+                if (queued == 0 || gen != hnGeneration) return@launch
+                hnChecking = true
+                // one reading takes the server some 10 to 30 seconds
+                for (attempt in 1..8) {
+                    delay(6000)
+                    if (gen != hnGeneration) return@launch
+                    val again = try {
+                        io { api.hnPosts() }
+                    } catch (e: ApiException) {
+                        continue
+                    }
+                    if (gen != hnGeneration) return@launch
+                    // a new reading, or the server's attempt failed: either way there is nothing more to wait for
+                    if (again.info?.polled != info.polled || again.info?.fails != info.fails) {
+                        takeHn(again)
+                        break
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (gen == hnGeneration) hnError = text(e)
+            } finally {
+                if (gen == hnGeneration) {
+                    hnLoading = false
+                    hnChecking = false
+                    hnBusy = false
+                }
+            }
+        }
+    }
+
+    private fun takeHn(page: HnPage) {
+        hnSupported = page.supported
+        hnInfo = page.info
+        if (page.supported) hnFeed = page.info?.feed
+        hnPosts = overlay(page.posts, hnSinceLoad, hnStarsSinceLoad)
+        hnLoadedAt = SystemClock.elapsedRealtime()
+    }
+
+    /** Is this a story of the Hacker News front-page feed? Those are in no unread counter but the picks'. */
+    private fun uncounted(post: Post) = post.feedId == hnFeed?.id
 
     /** The list and its paging position belong to one query: drop both when the query changes. */
     private fun clearList() {
@@ -327,7 +423,10 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** Read state the user set wins over an answer the server prepared before it knew about it. */
-    private fun overlay(list: List<Post>): List<Post> =
+    private fun overlay(
+        list: List<Post>, sinceLoad: Map<Long, Boolean> = this.sinceLoad,
+        starsSinceLoad: Map<Long, Boolean> = this.starsSinceLoad,
+    ): List<Post> =
         if (pending.isEmpty() && sinceLoad.isEmpty() && pendingStars.isEmpty() && starsSinceLoad.isEmpty()) list
         else list.map { p ->
             val read = pending[p.id] ?: sinceLoad[p.id] ?: p.read
@@ -336,19 +435,24 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
         }
 
     fun setRead(post: Post, read: Boolean) {
-        val current = posts.firstOrNull { it.id == post.id } ?: post
+        // a Hacker News story can be on screen in two lists (the picks and the front page): both follow
+        val current = posts.firstOrNull { it.id == post.id } ?: hnPosts.firstOrNull { it.id == post.id } ?: post
         if (current.read == read) return
         posts = posts.map { if (it.id == post.id) it.copy(read = read) else it }
+        hnPosts = hnPosts.map { if (it.id == post.id) it.copy(read = read) else it }
         val delta = if (read) -1 else 1
-        feeds = feeds.map { if (it.id == post.feedId) it.copy(unread = (it.unread + delta).coerceAtLeast(0)) else it }
-        totalUnread = (totalUnread + delta).coerceAtLeast(0)
-        if (current.topic != null) {
-            topics = topics.map { if (it.name == current.topic) it.copy(unread = (it.unread + delta).coerceAtLeast(0)) else it }
+        if (!uncounted(post)) {
+            feeds = feeds.map { if (it.id == post.feedId) it.copy(unread = (it.unread + delta).coerceAtLeast(0)) else it }
+            totalUnread = (totalUnread + delta).coerceAtLeast(0)
+            if (current.topic != null) {
+                topics = topics.map { if (it.name == current.topic) it.copy(unread = (it.unread + delta).coerceAtLeast(0)) else it }
+            }
         }
         if (post.id in pickIds) picksUnread = (picksUnread + delta).coerceIn(0, picks)
         countsEpoch++
         pending[post.id] = read
         if (loading) sinceLoad[post.id] = read
+        if (hnBusy) hnSinceLoad[post.id] = read
         settings.pendingMarks = pending
         flush()
     }
@@ -436,17 +540,20 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
         val ids = posts.take(index + 1).filter { !it.read }
         if (ids.isEmpty()) return
         val idSet = ids.mapTo(HashSet()) { it.id }
-        val perFeed = ids.groupingBy { it.feedId }.eachCount()
-        val perTopic = ids.mapNotNull { it.topic }.groupingBy { it }.eachCount()
+        val counted = ids.filterNot { uncounted(it) }       // Hacker News stories among the picks: no counter but theirs
+        val perFeed = counted.groupingBy { it.feedId }.eachCount()
+        val perTopic = counted.mapNotNull { it.topic }.groupingBy { it }.eachCount()
         topics = topics.map { t -> perTopic[t.name]?.let { t.copy(unread = (t.unread - it).coerceAtLeast(0)) } ?: t }
         picksUnread = (picksUnread - ids.count { it.id in pickIds }).coerceAtLeast(0)
         posts = posts.map { if (it.id in idSet) it.copy(read = true) else it }
+        hnPosts = hnPosts.map { if (it.id in idSet) it.copy(read = true) else it }
         feeds = feeds.map { f -> perFeed[f.id]?.let { f.copy(unread = (f.unread - it).coerceAtLeast(0)) } ?: f }
-        totalUnread = (totalUnread - ids.size).coerceAtLeast(0)
+        totalUnread = (totalUnread - counted.size).coerceAtLeast(0)
         countsEpoch++
         for (id in idSet) {
             pending[id] = true
             if (loading) sinceLoad[id] = true
+            if (hnBusy) hnSinceLoad[id] = true
         }
         settings.pendingMarks = pending
         say(if (ids.size == 1) "1 post marked read" else "${ids.size} posts marked read")
@@ -493,10 +600,12 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
 
     fun toggleStar(post: Post) {
         val id = post.id
-        val current = pendingStars[id] ?: (posts.firstOrNull { it.id == id } ?: post).starred
+        val current = pendingStars[id]
+            ?: (posts.firstOrNull { it.id == id } ?: hnPosts.firstOrNull { it.id == id } ?: post).starred
         if (id !in pendingStars) starBase[id] = current
         pendingStars[id] = !current     // the wish lives here, not in the list (which a reload replaces)
         posts = posts.map { if (it.id == id) it.copy(starred = !current) else it }
+        hnPosts = hnPosts.map { if (it.id == id) it.copy(starred = !current) else it }
         viewModelScope.launch {
             // one request at a time, each sending the latest wish: quick taps can't arrive out of order
             starLock.withLock {
@@ -505,6 +614,7 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                     io { api.star(id, want) }
                     starBase[id] = want             // the server has this now
                     if (loading) starsSinceLoad[id] = want
+                    if (hnBusy) hnStarsSinceLoad[id] = want
                     if (pendingStars[id] == want) {
                         pendingStars.remove(id)
                         starBase.remove(id)
@@ -516,6 +626,7 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                         pendingStars.remove(id)
                         val server = starBase.remove(id) ?: !want
                         posts = posts.map { if (it.id == id) it.copy(starred = server) else it }
+                        hnPosts = hnPosts.map { if (it.id == id) it.copy(starred = server) else it }
                     }
                     say(text(e))
                 }
@@ -623,6 +734,16 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
             serverEpoch++
             settings.pendingMarks = pending
             clearList()
+            hnGeneration++
+            hnPosts = emptyList()
+            hnInfo = null
+            hnFeed = null
+            hnSupported = null
+            hnError = null
+            hnLoading = false
+            hnChecking = false
+            hnBusy = false
+            hnLoadedAt = 0
         }
         settings.saveConnection(newHome, newAway, newKey, newCfId, newCfSecret)
         icons.clear()           // another server may use the same feed numbers for other feeds

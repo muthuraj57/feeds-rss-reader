@@ -20,9 +20,25 @@ data class Post(
     val topic: String? = null,  // from the server's AI rating; null = not rated (yet)
     val score: Int? = null,     // 0-100: how much the owner is expected to want this post
     val gist: String? = null,   // one line about the post, only in the daily picks
+    // only for stories of the Hacker News front page: the story's number there, its place (null once it left
+    // the page), points and comment count
+    val hnId: Long? = null, val hnRank: Int? = null, val hnPoints: Int? = null, val hnComments: Int? = null,
 )
 
 data class Topic(val name: String, val unread: Int)
+
+/** The server's Hacker News front-page feed: it is not among the feeds, it has its own list. */
+data class HnInfo(
+    val feedId: Long, val title: String, val count: Int,
+    val polled: Long,           // when the server last read the front page (0 = not yet)
+    val fails: Int, val error: String?,
+) {
+    /** Stands in for the feed where its posts show up among others (the daily picks, starred posts). */
+    val feed: Feed get() = Feed(feedId, title, "https://news.ycombinator.com/", "hn", 0, error, fails, polled)
+}
+
+/** supported = false: an older server that knows no front-page list. */
+data class HnPage(val posts: List<Post>, val info: HnInfo?, val supported: Boolean, val now: Long)
 
 data class FeedList(
     val feeds: List<Feed>, val totalUnread: Int, val summaries: Boolean,
@@ -31,6 +47,7 @@ data class FeedList(
     val picks: Int = 0, val picksUnread: Int = 0, val picksDay: String? = null,   // the newest daily digest
     val pickIds: Set<Long> = emptySet(),
     val now: Long = 0,                  // the server's clock (seconds)
+    val hn: HnInfo? = null,
 )
 data class PostPage(val posts: List<Post>, val nextCursor: String?, val maxId: Long)
 
@@ -299,6 +316,7 @@ class Api(private val settings: Settings) {
             picksDay = digest?.optStringOrNull("day"), now = o.optLong("now"),
             pickIds = digest?.optJSONArray("ids")?.let { a -> (0 until a.length()).mapTo(HashSet()) { a.optLong(it) } }
                 ?: emptySet(),
+            hn = parseHn(o),
         )
     }
 
@@ -316,8 +334,20 @@ class Api(private val settings: Settings) {
         if (oldestFirst) q.append("&order=asc")
         if (cursor != null) q.append("&cursor=").append(enc(cursor))
         val o = request("GET", q.toString(), null)
+        return PostPage(parsePosts(o), o.optStringOrNull("next_cursor"), o.optLong("max_id"))
+    }
+
+    /** The Hacker News front page as the server last read it, in its order. */
+    fun hnPosts(): HnPage {
+        val o = request("GET", "/api/posts?hn=1", null)
+        // an older server ignores "hn=1" and answers with the newest posts of all feeds: not what was asked for
+        val supported = o.has("hn")
+        return HnPage(if (supported) parsePosts(o) else emptyList(), parseHn(o), supported, o.optLong("now"))
+    }
+
+    private fun parsePosts(o: JSONObject): List<Post> {
         val arr = o.getJSONArray("posts")
-        val posts = (0 until arr.length()).map { i ->
+        return (0 until arr.length()).map { i ->
             val p = arr.getJSONObject(i)
             Post(
                 id = p.getLong("id"), feedId = p.getLong("feed_id"), title = p.optString("title"),
@@ -326,9 +356,20 @@ class Api(private val settings: Settings) {
                 read = p.optBoolean("read"), starred = p.optBoolean("starred"),
                 topic = p.optStringOrNull("topic"), score = if (p.isNull("score")) null else p.optInt("score"),
                 gist = p.optStringOrNull("gist"),
+                hnId = if (p.isNull("hn_id")) null else p.optLong("hn_id"),
+                hnRank = if (p.isNull("hn_rank")) null else p.optInt("hn_rank"),
+                hnPoints = if (p.isNull("hn_points")) null else p.optInt("hn_points"),
+                hnComments = if (p.isNull("hn_comments")) null else p.optInt("hn_comments"),
             )
         }
-        return PostPage(posts, o.optStringOrNull("next_cursor"), o.optLong("max_id"))
+    }
+
+    /** The "hn" part of an answer; null from an older server or one without a Hacker News feed. */
+    private fun parseHn(o: JSONObject): HnInfo? = o.optJSONObject("hn")?.let { h ->
+        HnInfo(
+            feedId = h.optLong("feed"), title = h.optString("title").ifBlank { "Hacker News" }, count = h.optInt("count"),
+            polled = h.optLong("polled"), fails = h.optInt("fails"), error = h.optStringOrNull("error"),
+        )
     }
 
     fun mark(ids: Collection<Long>, read: Boolean) {
@@ -382,8 +423,9 @@ class Api(private val settings: Settings) {
         request("POST", "/api/feeds/delete", JSONObject().put("id", id), idempotent = false)
     }
 
-    /** Returns how many feeds the server will check now. */
-    fun refresh(): Int = request("POST", "/api/refresh", JSONObject()).optInt("queued")
+    /** Returns how many feeds the server will check now (feedId: only that one). */
+    fun refresh(feedId: Long? = null): Int =
+        request("POST", "/api/refresh", JSONObject().apply { if (feedId != null) put("feed", feedId) }).optInt("queued")
 
     private fun parseFeed(f: JSONObject) = Feed(
         id = f.getLong("id"), title = f.optString("title"), url = f.optString("url"), kind = f.optString("kind"),

@@ -3,6 +3,8 @@
 
 One process: a fetcher thread polls the subscribed feeds (conditional GET, per-host spacing, backoff) into SQLite,
 and an HTTP JSON API serves the phone app (feeds, posts, read/star state).
+The Hacker News front-page feed is special: it is read from the Hacker News API (the 30 ranked stories with
+points and comment counts) and served as its own list, outside the unread pile of the other feeds.
 
 Settings: rss-reader.config next to this file (chmod 600):  PORT=5875  TOKEN=<long random string>
 Data: data/reader.db.   Import a Feeder export once:  python3 app.py --import feeder-export.json
@@ -52,6 +54,12 @@ OLD_ITEM_DAYS = 30          # an item this old that shows up later in a known fe
 PRUNE_DAYS = 180            # read HN/Reddit posts older than this are deleted
 STALE_UNREAD_DAYS = 60      # unread HN/Reddit posts older than this are marked read
 MIN_REFETCH = 300           # never ask the same feed twice within this many seconds
+HN_API = "https://hacker-news.firebaseio.com/v0/"       # the official Hacker News API
+HN_ITEM_URL = "https://news.ycombinator.com/item?id=%d"
+HN_FRONT = 30               # stories on the front page
+HN_POLL = 10 * 60           # the front page is read this often
+HN_POLL_DEADLINE = 240      # one reading of the front page (31 requests) is given up after this many seconds
+HN_OFF_DAYS = 3             # an unread story that left the front page this long ago is marked read
 MAX_HUNG = 20               # abandoned (hung) downloads tolerated before the process restarts itself
 ICON_MAX_BYTES = 150 * 1024         # a site icon larger than this is not stored
 ICON_RETRY_OK = 60 * 86400          # look again for a newer icon after this long
@@ -196,10 +204,17 @@ class DB:
         self.con.executescript(SCHEMA)
         # columns added after the first release: topic and score come from the AI rating, opened = the user read it
         have = {r[1] for r in self.con.execute("PRAGMA table_info(posts)")}
+        # hn_*: a story of the Hacker News front page (see poll_hn): its number there, place 1-30 (NULL once it
+        # dropped off), points, comment count, and the time of the last reading that had it on the front page
         for name, decl in (("topic", "TEXT"), ("score", "INTEGER"), ("opened", "INTEGER NOT NULL DEFAULT 0"),
-                           ("rated_at", "INTEGER")):
+                           ("rated_at", "INTEGER"), ("hn_id", "INTEGER"), ("hn_rank", "INTEGER"),
+                           ("hn_points", "INTEGER"), ("hn_comments", "INTEGER"), ("hn_seen", "INTEGER")):
             if name not in have:
                 self.con.execute("ALTER TABLE posts ADD COLUMN %s %s" % (name, decl))
+        # here, not in SCHEMA: on an older database the columns exist only after the loop above
+        self.con.execute("CREATE INDEX IF NOT EXISTS posts_hn_id ON posts (hn_id) WHERE hn_id IS NOT NULL")
+        self.con.execute("CREATE INDEX IF NOT EXISTS posts_hn_rank ON posts (feed_id, hn_rank)"
+                         " WHERE hn_rank IS NOT NULL")
         try:
             os.chmod(path, 0o600)
         except OSError:
@@ -235,6 +250,30 @@ def feed_kind(url):
     if host in ("news.ycombinator.com", "hnrss.org"):
         return "hn"
     return "blog"
+
+
+def hn_front_url(url):
+    """True for the feed address of the Hacker News front page (not hnrss.org or other Hacker News feeds)."""
+    try:
+        u = urllib.parse.urlsplit(url)
+        host = (u.hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "news.ycombinator.com" and u.path.rstrip("/") in ("", "/rss", "/news")
+
+
+def hn_feed(db):
+    """The feed row that stands for the Hacker News front page (the oldest, if there are several), or None."""
+    for r in db.q("SELECT * FROM feeds WHERE kind='hn' ORDER BY id"):
+        if hn_front_url(r["url"]):
+            return r
+    return None
+
+
+def hn_feed_id(db):
+    """Id of the Hacker News front-page feed; -1 (no feed has that id) when there is none."""
+    front = hn_feed(db)
+    return front["id"] if front else -1
 
 
 _DROP_PARAMS = ("source", "ref", "fbclid", "gclid")
@@ -626,7 +665,10 @@ def interest_profile(db):
     """What the owner likes to read, as text for the rating request: their own topic lists plus recent behaviour."""
     own = {r["key"]: r["value"] for r in db.q("SELECT key, value FROM settings WHERE key IN ('likes', 'dislikes')")}
     liked = db.q("SELECT title FROM posts WHERE opened=1 OR is_starred=1 ORDER BY id DESC LIMIT 30")
-    skipped = db.q("SELECT title FROM posts WHERE is_read=1 AND opened=0 AND is_starred=0 ORDER BY id DESC LIMIT 20")
+    # not the Hacker News front page: its stories are marked read by the server once they are off the page
+    # (see store_hn), which says nothing about the owner's taste
+    skipped = db.q("SELECT title FROM posts WHERE is_read=1 AND opened=0 AND is_starred=0 AND feed_id != ?"
+                   " ORDER BY id DESC LIMIT 20", (hn_feed_id(db),))
     out = []
     if own.get("likes"):
         out.append("Topics they say they like: " + own["likes"])
@@ -1279,27 +1321,158 @@ def fetch_feed(db, feed):
             log("feed %d %s: %d new (%d unread)" % (feed["id"], feed["title"], new, unread))
         return "ok"
     except Exception as e:
-        if isinstance(e, FetchError):
-            msg, network, retry_after = str(e), e.network, e.retry_after
-        elif isinstance(e, ET.ParseError):
-            msg, network, retry_after = "not valid XML: %s" % e, False, None
-        else:
-            msg, network, retry_after = "%s: %s" % (type(e).__name__, e), False, None
-        if network and not internet_up():
-            # router restart / power cut: not the feed's fault, so no failure is counted; try again soon
-            db.run("UPDATE feeds SET next_fetch=? WHERE id=?", (now + random.randint(600, 900), feed["id"]))
-            return "offline"
-        fails = feed["fails"] + 1
-        delay = min(900 * 2 ** min(fails - 1, 10), 86400)
-        if network:                        # may be our own network (router restart): keep retrying sooner
-            delay = min(delay, 3600 if fails <= 8 else 6 * 3600)
-        if retry_after:
-            delay = max(delay, min(retry_after, 6 * 3600))
-        delay = int(delay * random.uniform(0.9, 1.1))
-        db.run("UPDATE feeds SET last_fetch=?, next_fetch=?, fails=?, last_error=? WHERE id=?",
-               (now, now + delay, fails, msg[:300], feed["id"]))
-        log("feed %d %s FAILED (%d): %s; retry in %d min" % (feed["id"], feed["title"], fails, msg[:200], delay // 60))
-        return "429:%d" % min(max(retry_after or 0, HOST_BLOCK), 6 * 3600) if msg == "HTTP 429" else "error"
+        return fetch_failed(db, feed, e, now)
+
+
+def fetch_failed(db, feed, e, now):
+    """Books a failed fetch of a feed (backoff, error text). Returns "offline", "429:<seconds>" or "error"."""
+    if isinstance(e, FetchError):
+        msg, network, retry_after = str(e), e.network, e.retry_after
+    elif isinstance(e, ET.ParseError):
+        msg, network, retry_after = "not valid XML: %s" % e, False, None
+    else:
+        msg, network, retry_after = "%s: %s" % (type(e).__name__, e), False, None
+    if network and not internet_up():
+        # router restart / power cut: not the feed's fault, so no failure is counted; try again soon
+        db.run("UPDATE feeds SET next_fetch=? WHERE id=?", (now + random.randint(600, 900), feed["id"]))
+        return "offline"
+    fails = feed["fails"] + 1
+    delay = min(900 * 2 ** min(fails - 1, 10), 86400)
+    if network:                        # may be our own network (router restart): keep retrying sooner
+        delay = min(delay, 3600 if fails <= 8 else 6 * 3600)
+    if retry_after:
+        delay = max(delay, min(retry_after, 6 * 3600))
+    delay = int(delay * random.uniform(0.9, 1.1))
+    db.run("UPDATE feeds SET last_fetch=?, next_fetch=?, fails=?, last_error=? WHERE id=?",
+           (now, now + delay, fails, msg[:300], feed["id"]))
+    log("feed %d %s FAILED (%d): %s; retry in %d min" % (feed["id"], feed["title"], fails, msg[:200], delay // 60))
+    return "429:%d" % min(max(retry_after or 0, HOST_BLOCK), 6 * 3600) if msg == "HTTP 429" else "error"
+
+
+# ----------------------------------------------------------------------------------------------- Hacker News
+
+def hn_json(path):
+    """One answer of the Hacker News API, parsed. Raises FetchError."""
+    data = http_get(HN_API + path)[1] or b""
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise FetchError("Hacker News API: answer not understood")
+
+
+def hn_count(v):
+    """A points or comments number from the API, or None for anything else."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < 10 ** 9 else None
+
+
+def hn_story(sid, now):
+    """One front-page story from the API as a dict, or None for one that is not shown (dead, deleted, no title:
+    a comment or poll option that got into the list). Raises FetchError when the API can't be read."""
+    it = hn_json("item/%d.json" % sid)
+    if it is None:
+        return None                         # the API answers "null" for an item it does not (yet) have
+    if not isinstance(it, dict):
+        raise FetchError("Hacker News API: answer not understood")
+    title = it.get("title")
+    title = strip_html(title, 300, title=True) if isinstance(title, str) else ""
+    if it.get("dead") or it.get("deleted") or not title:
+        return None
+    link = it.get("url")
+    if (not isinstance(link, str) or len(link) > 2000
+            or not re.fullmatch(r"https?://[^\s/]+[^\s\x00-\x1f\x7f]*", link, re.I)):
+        link = HN_ITEM_URL % sid            # Ask HN and other text posts: the story is its own discussion
+    when = it.get("time")
+    when = min(when, now) if isinstance(when, int) and not isinstance(when, bool) and when > 0 else now
+    text = it.get("text")
+    return {"title": title, "link": link, "published": when, "points": hn_count(it.get("score")),
+            "comments": hn_count(it.get("descendants")),
+            "excerpt": strip_html(text, EXCERPT_LEN) if isinstance(text, str) else ""}
+
+
+def store_hn(con, fid, stories, now):
+    """Stores one reading of the front page (inside a transaction). stories = [(story id, dict | None | False)]
+    in page order: None = not shown, False = its details could not be read this time.
+    Returns (new posts, posts that left the page, old unread ones marked read)."""
+    rank = new = 0
+    for sid, st in stories:
+        if st is None:
+            continue
+        row = con.execute("SELECT id FROM posts WHERE feed_id=? AND hn_id=?", (fid, sid)).fetchone()
+        if not row:
+            # a story stored from the RSS feed in earlier days: that feed gave the story page as "comments"
+            # (and as the link of a text post)
+            row = con.execute("SELECT id FROM posts WHERE feed_id=? AND hn_id IS NULL AND (comments=? OR link=?)"
+                              " ORDER BY id LIMIT 1", (fid, HN_ITEM_URL % sid, HN_ITEM_URL % sid)).fetchone()
+        if row and st:
+            rank += 1
+            con.execute("UPDATE posts SET hn_id=?, hn_rank=?, hn_points=?, hn_comments=?, hn_seen=?, title=?,"
+                        " comments=COALESCE(comments, ?) WHERE id=?",
+                        (sid, rank, st["points"], st["comments"], now, st["title"], HN_ITEM_URL % sid, row["id"]))
+        elif row:
+            # details not readable this time: it keeps its place on the page and what is known about it
+            rank += 1
+            con.execute("UPDATE posts SET hn_rank=?, hn_seen=? WHERE id=?", (rank, now, row["id"]))
+        elif st:
+            # the key is the story number, not the link: the same article can be posted twice
+            cur = con.execute(
+                "INSERT OR IGNORE INTO posts (feed_id, key, title, link, comments, published, added_at, excerpt,"
+                " is_read, hn_id, hn_rank, hn_points, hn_comments, hn_seen) VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?,?)",
+                (fid, "hn:%d" % sid, st["title"], st["link"], HN_ITEM_URL % sid, st["published"], now, st["excerpt"],
+                 sid, rank + 1, st["points"], st["comments"], now))
+            rank += cur.rowcount
+            new += cur.rowcount
+    off = con.execute("UPDATE posts SET hn_rank=NULL WHERE feed_id=? AND hn_rank IS NOT NULL"
+                      " AND (hn_seen IS NULL OR hn_seen != ?)", (fid, now)).rowcount
+    # the front page is a place to look at, not a pile to work through: what left it days ago counts as read
+    # (stories kept from the RSS days were never seen on the page: their age counts)
+    aged = con.execute("UPDATE posts SET is_read=1 WHERE feed_id=? AND is_read=0 AND is_starred=0 AND hn_rank IS NULL"
+                       " AND COALESCE(hn_seen, added_at) < ?", (fid, now - HN_OFF_DAYS * 86400)).rowcount
+    return new, off, aged
+
+
+def poll_hn(db, feed, alive=lambda: None):
+    """Reads the Hacker News front page from the API into the posts of `feed`. Same results as fetch_feed.
+    Nothing is stored unless the whole page could be read (single stories may fail: they keep what is stored),
+    so a failed reading leaves the last known front page in place. alive() is called before every request."""
+    now = int(time.time())
+    try:
+        ids = hn_json("topstories.json")
+        if not isinstance(ids, list):
+            raise FetchError("Hacker News API: answer not understood")
+        seen = set()
+        ids = [i for i in ids if isinstance(i, int) and not isinstance(i, bool) and 0 < i < 2 ** 53
+               and not (i in seen or seen.add(i))][:HN_FRONT]
+        if len(ids) < HN_FRONT // 3:        # the real list has hundreds: this is a glitch, keep the stored page
+            raise FetchError("Hacker News API: the front page is empty")
+        give_up = time.time() + HN_POLL_DEADLINE
+        stories, failed = [], 0
+        for sid in ids:
+            alive()
+            try:
+                if time.time() > give_up:
+                    raise FetchError("Hacker News API: too slow", network=True)
+                time.sleep(0.1)             # 30 requests in a row to one host: not back-to-back
+                stories.append((sid, hn_story(sid, now)))
+            except FetchError as e:
+                failed += 1
+                stories.append((sid, False))
+                # a page with holes is still the page; one that is mostly holes is a failed reading
+                if (failed > HN_FRONT // 3 or e.retry_after or re.search(r"HTTP (429|5\d\d)", str(e))
+                        or (e.network and not internet_up())):
+                    raise
+        if sum(1 for _, st in stories if st is not None) < len(ids) // 2:
+            # e.g. every story answered "null": not a front page, the stored one stays
+            raise FetchError("Hacker News API: answer not understood")
+        new, off, aged = db.tx(lambda con: store_hn(con, feed["id"], stories, now))
+        db.run("UPDATE feeds SET last_fetch=?, last_ok=?, next_fetch=?, fails=0, last_error=NULL, fetched_once=1"
+               " WHERE id=?", (now, now, now + int(HN_POLL * random.uniform(0.9, 1.1)), feed["id"]))
+        if new or failed or aged:
+            log("feed %d %s: front page, %d new, %d left it%s%s" % (
+                feed["id"], feed["title"], new, off, ", %d stories not readable" % failed if failed else "",
+                ", %d old unread marked read" % aged if aged else ""))
+        return "ok"
+    except Exception as e:
+        return fetch_failed(db, feed, e, now)
 
 
 class Fetcher(threading.Thread):
@@ -1309,6 +1482,11 @@ class Fetcher(threading.Thread):
         self.wake = threading.Event()
         self.host_last = {}
         self.last_prune = 0
+        # the front page was an RSS feed in earlier versions: its first API reading should not wait for the old
+        # schedule or an old failure's backoff
+        front = hn_feed_id(db)
+        if front and not db.q("SELECT 1 FROM posts WHERE feed_id=? AND hn_id IS NOT NULL LIMIT 1", (front,)):
+            db.run("UPDATE feeds SET next_fetch=0, fails=0 WHERE id=?", (front,))
         self.last_cycle = 0
         self.recent = {}            # feed id -> time of our last attempt (guard if the database can't be written)
         self.host_block = {}        # site -> time until which it is left alone (it answered 429)
@@ -1324,6 +1502,9 @@ class Fetcher(threading.Thread):
         self.digest_after = 0
         self.extras = True          # rating, digest, notification (off for the one-shot --once run)
         self.notify_after = 0
+
+    def beat(self):
+        self.heartbeat = time.monotonic()
 
     def run(self):
         while True:
@@ -1476,6 +1657,7 @@ class Fetcher(threading.Thread):
     def cycle(self):
         self.last_cycle = int(time.time())
         due = self.db.q("SELECT * FROM feeds WHERE next_fetch <= ? ORDER BY next_fetch LIMIT 25", (int(time.time()),))
+        front = hn_feed_id(self.db) if due else -1     # this one is read from the Hacker News API, not as RSS
         for feed in due:
             try:
                 host = (urllib.parse.urlsplit(feed["url"]).hostname or "").lower()
@@ -1486,6 +1668,8 @@ class Fetcher(threading.Thread):
                 continue
             if feed["kind"] == "reddit":
                 host = "reddit"                 # www / old / np are one site with one rate limit
+            if feed["id"] == front:
+                host = urllib.parse.urlsplit(HN_API).hostname      # the site we actually ask
             if self.host_block.get(host, 0) > time.time():
                 self.db.run("UPDATE feeds SET next_fetch=? WHERE id=?",
                             (int(self.host_block[host]) + random.randint(0, 600), feed["id"]))
@@ -1504,7 +1688,7 @@ class Fetcher(threading.Thread):
             self.recent[feed["id"]] = time.time()
             self.heartbeat = time.monotonic()
             try:
-                result = fetch_feed(self.db, cur[0])
+                result = poll_hn(self.db, cur[0], self.beat) if feed["id"] == front else fetch_feed(self.db, cur[0])
             finally:
                 self.host_last[host] = time.time()
             if result == "offline":
@@ -1621,10 +1805,12 @@ def feed_json(r, unread, icon=0):
 
 
 def post_json(r):
+    # hn_*: only for stories of the Hacker News front page (null otherwise); hn_rank is null once it left the page
     return {"id": r["id"], "feed_id": r["feed_id"], "title": r["title"], "link": r["link"], "comments": r["comments"],
             "published": r["published"], "excerpt": r["excerpt"], "read": bool(r["is_read"]),
             "starred": bool(r["is_starred"]), "topic": r["topic"], "score": r["score"],
-            "gist": r["gist"] if "gist" in r.keys() else None}
+            "gist": r["gist"] if "gist" in r.keys() else None,
+            "hn_id": r["hn_id"], "hn_rank": r["hn_rank"], "hn_points": r["hn_points"], "hn_comments": r["hn_comments"]}
 
 
 def as_bool(v, name, default=True):
@@ -1655,22 +1841,37 @@ class Api:
         self.summary_lock = threading.Lock()    # one article at a time
         self.summary_failed = {}                # post id -> (time, status, message): no retry storm on a bad page
 
+    def hn_info(self, front):
+        """What the app needs to know about the Hacker News front page (front = its feed row), or None."""
+        if not front:
+            return None
+        r = self.db.q("SELECT COUNT(*) n, MAX(hn_seen) seen FROM posts WHERE feed_id=? AND hn_rank IS NOT NULL",
+                      (front["id"],))[0]
+        # polled = the last reading that worked (every story on the page carries its time)
+        return {"feed": front["id"], "count": r["n"], "polled": r["seen"], "title": front["title"],
+                "fails": front["fails"], "error": front["last_error"]}
+
     # ---- reads
     def feeds(self, qs):
+        # the Hacker News front page is its own list ("hn" below): not among the feeds, not in any unread count
+        front = hn_feed(self.db)
+        hid = front["id"] if front else -1
         counts = {r["feed_id"]: r["n"] for r in
                   self.db.q("SELECT feed_id, COUNT(*) n FROM posts WHERE is_read=0 GROUP BY feed_id")}
-        rows = self.db.q("SELECT * FROM feeds ORDER BY title COLLATE NOCASE")
+        counts.pop(hid, None)
+        rows = [r for r in self.db.q("SELECT * FROM feeds ORDER BY title COLLATE NOCASE") if r["id"] != hid]
         icons = {r["feed_id"]: r["checked"] for r in
                  self.db.q("SELECT feed_id, checked FROM icons WHERE data IS NOT NULL")}
         topics = {r["topic"]: r["n"] for r in self.db.q(
-            "SELECT topic, COUNT(*) n FROM posts WHERE is_read=0 AND topic IS NOT NULL GROUP BY topic")}
+            "SELECT topic, COUNT(*) n FROM posts WHERE is_read=0 AND topic IS NOT NULL AND feed_id != ?"
+            " GROUP BY topic", (hid,))}
         d = self.db.q("SELECT d.id, d.day, d.made_at, d.candidates, (SELECT COUNT(*) FROM digest_items i JOIN posts p"
                       " ON p.id=i.post_id WHERE i.digest_id=d.id) n, (SELECT COUNT(*) FROM digest_items i JOIN posts p"
                       " ON p.id=i.post_id WHERE i.digest_id=d.id AND p.is_read=0) unread"
                       " FROM digests d ORDER BY d.id DESC LIMIT 1")
         return {"feeds": [feed_json(r, counts.get(r["id"], 0), icons.get(r["id"], 0)) for r in rows],
                 "total_unread": sum(counts.values()), "now": int(time.time()), "summaries": bool(GEMINI_KEY),
-                "interest": bool(GEMINI_KEY),
+                "interest": bool(GEMINI_KEY), "hn": self.hn_info(front),
                 "topics": [{"name": t, "unread": topics[t]} for t in TOPICS if topics.get(t)],
                 "digest": {"day": d[0]["day"], "made_at": d[0]["made_at"], "candidates": d[0]["candidates"],
                            "count": d[0]["n"], "unread": d[0]["unread"],
@@ -1694,6 +1895,15 @@ class Api:
                                  " WHERE i.digest_id=(SELECT MAX(id) FROM digests) ORDER BY i.rank")
             return {"posts": [post_json(r) for r in rows], "next_cursor": None, "max_id": max_id,
                     "now": int(time.time())}
+        if qs.get("hn") == "1":         # the Hacker News front page as it is now, in its order; no filters
+            front = hn_feed(self.db)
+            with self.db.lock:
+                max_id = self.db.q("SELECT COALESCE(MAX(id), 0) m FROM posts")[0]["m"]
+                rows = self.db.q("SELECT * FROM posts WHERE feed_id=? AND hn_rank IS NOT NULL"
+                                 " ORDER BY hn_rank, id LIMIT ?", (front["id"] if front else -1, HN_FRONT))
+                info = self.hn_info(front)
+            return {"posts": [post_json(r) for r in rows], "next_cursor": None, "max_id": max_id,
+                    "now": int(time.time()), "hn": info}
         where, args = [], []
         if qs.get("topic"):
             if qs["topic"] not in TOPICS:
@@ -1712,6 +1922,11 @@ class Api:
         if qs.get("feed"):
             where.append("feed_id=?")
             args.append(as_int(qs["feed"], "feed"))
+        elif qs.get("starred") != "1":
+            # lists across all feeds leave the Hacker News front page out (it has its own list); a starred
+            # story is still among the starred posts
+            where.append("feed_id != ?")
+            args.append(hn_feed_id(self.db))
         if qs.get("unread") == "1":
             where.append("is_read=0")
         if qs.get("starred") == "1":
@@ -1777,6 +1992,9 @@ class Api:
         if body.get("feed") is not None:
             sql += " AND feed_id=?"
             args.append(as_int(body["feed"], "feed", 1))
+        else:
+            sql += " AND feed_id != ?"      # "all" and a topic never show the Hacker News front page
+            args.append(hn_feed_id(self.db))
         if body.get("topic") is not None:
             if body["topic"] not in TOPICS:
                 raise ApiError(400, "unknown topic")
@@ -1918,9 +2136,10 @@ class Api:
         now = int(time.time())
         host = urllib.parse.urlsplit(url).hostname or ""
         try:
+            # the Hacker News front page is read from the API from now on: at once, for its ranks and points
             self.db.run("INSERT INTO feeds (url, title, site_url, favicon, kind, added_at, next_fetch) VALUES (?,?,?,?,?,?,?)",
                         (url, title, feed_site(data, url), None, feed_kind(url), now,
-                         now + INTERVALS.get(feed_kind(url), INTERVALS["blog"])))
+                         0 if hn_front_url(url) else now + INTERVALS.get(feed_kind(url), INTERVALS["blog"])))
         except sqlite3.IntegrityError:
             raise ApiError(409, "already subscribed")
         feed = self.db.q("SELECT * FROM feeds WHERE url=?", (url,))[0]
@@ -1928,6 +2147,8 @@ class Api:
         self.db.run("UPDATE feeds SET etag=?, last_modified=?, last_fetch=?, last_ok=?, fetched_once=1 WHERE id=?",
                     (etag, last_mod, now, now, feed["id"]))
         log("feed added: %d %s (%s), %d items" % (feed["id"], title, host, len(items)))
+        if hn_front_url(url):
+            self.fetcher.wake.set()
         unread = self.db.q("SELECT COUNT(*) n FROM posts WHERE feed_id=? AND is_read=0", (feed["id"],))[0]["n"]
         return {"feed": feed_json(self.db.q("SELECT * FROM feeds WHERE id=?", (feed["id"],))[0], unread)}
 
@@ -1954,7 +2175,11 @@ class Api:
     def refresh(self, body):
         # only feeds that are healthy and not fetched in the last 10 minutes: a refresh button must not hammer
         # the sites, nor cut short the backoff (or a Retry-After) of a failing feed
-        sql, args = "UPDATE feeds SET next_fetch=0 WHERE fails=0 AND COALESCE(last_fetch,0) < ?", [int(time.time()) - 600]
+        # (the Hacker News front page is read every 10 minutes anyway: it may be asked for after MIN_REFETCH)
+        now = int(time.time())
+        sql = ("UPDATE feeds SET next_fetch=0 WHERE fails=0"
+               " AND COALESCE(last_fetch,0) < CASE WHEN id=? THEN ? ELSE ? END")
+        args = [hn_feed_id(self.db), now - MIN_REFETCH, now - 600]
         if body.get("feed") is not None:
             sql += " AND id=?"
             args.append(as_int(body["feed"], "feed", 1))
