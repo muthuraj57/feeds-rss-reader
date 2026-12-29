@@ -1,0 +1,29 @@
+# server secrets and data
+rss-reader.config
+data/
+*.log
+*.log.tmp
+reddit-private-link.txt
+feeder-export*.json
+*.opml
+*.db
+*.db-*
+*.bak*
+__pycache__/
+*.pyc
+# android secrets
+android/server.properties
+android/keystore.properties
+android/local.properties
+*.jks
+*.keystore
+*.p12
+# build output
+build/
+.gradle/
+.kotlin/
+*.apk
+*.aab
+.idea/
+*.iml
+.DS_Store

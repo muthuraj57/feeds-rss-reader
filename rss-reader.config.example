@@ -1,0 +1,19 @@
+# Copy to rss-reader.config and chmod 600.
+PORT=5875
+# The phone app sends this in the X-Reader-Key header. Make one with:  python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+TOKEN=
+# Reddit refuses anonymous feed requests. Log in to Reddit, open https://www.reddit.com/prefs/feeds/ and copy the
+# part after "?" from any of the RSS links there (feed=...&user=...). It is added to every Reddit feed request.
+REDDIT_QUERY=
+# Names are resolved to IPv4 only (for hosts whose IPv6 is unreliable). IPV4_ONLY=0 switches that off.
+#IPV4_ONLY=1
+# Optional: article summaries in the app ("Summary" link). A free Gemini API key from https://aistudio.google.com/
+# (450 AI requests a day at most; the article text is sent to Google).
+GEMINI_KEY=
+#GEMINI_MODEL=gemini-flash-lite-latest
+# With a GEMINI_KEY the reader also rates posts by interest (topics, "Sort by interest") and makes a daily digest.
+# DIGEST_AT = local time HH:MM (default 07:30) or off. DIGEST_WEBHOOK = optional address that gets a POST with JSON
+# {"title", "message", "count"} when the digest is ready, e.g. a Home Assistant webhook automation
+# (see README.md). Redirects are not followed.
+#DIGEST_AT=07:30
+#DIGEST_WEBHOOK=http://homeassistant.local/api/webhook/<long random id>

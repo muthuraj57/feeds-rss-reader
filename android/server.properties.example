@@ -1,0 +1,10 @@
+# Copy to server.properties (gitignored) and build with -Pfeeds.personal=true to pre-fill the setup screen of
+# your own build. Without that flag the file is ignored.
+# The addresses, the key and the Cloudflare ID and secret end up inside the APK: never publish an APK built
+# this way. A newer personal build with changed values replaces the values stored on the phone once.
+home_url=http://192.168.x.x:5875
+away_url=
+key=
+# Only if the away address is behind Cloudflare Access (a service token); sent to the away address only.
+cf_client_id=
+cf_client_secret=
