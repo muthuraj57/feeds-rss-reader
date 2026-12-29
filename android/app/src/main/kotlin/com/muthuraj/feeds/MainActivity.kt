@@ -270,6 +270,9 @@ private fun ReaderScreen(vm: ReaderViewModel) {
     var showInterests by rememberSaveable { mutableStateOf(false) }
     var manageFeedId by rememberSaveable { mutableStateOf<Long?>(null) }
     var tab by rememberSaveable { mutableStateOf(TAB_FEEDS) }      // bottom bar: the feeds, or the Hacker News page
+    LaunchedEffect(vm.showTab) {
+        vm.showTab?.let { tab = if (it == "hn") TAB_HN else TAB_FEEDS; vm.showTab = null }
+    }
     // the Hacker News discussion being read: story number, title, article address ("" = none)
     var hn by rememberSaveable { mutableStateOf<ArrayList<String>?>(null) }
     val openDiscussion: (Post, Long?) -> Boolean = { post, id ->
@@ -344,7 +347,8 @@ private fun ReaderScreen(vm: ReaderViewModel) {
     }
 
     if (tab == TAB_HN) HnTab(
-        vm, snackbar, tabs, hnListState, onOpen = openPost, onComments = openComments,
+        vm, snackbar, tabs, hnListState, onManage = { vm.hnInfo?.let { manageFeedId = it.feedId } },
+        onOpen = openPost, onComments = openComments,
         onShare = { share(context, it) },
     ) else ModalNavigationDrawer(
         drawerState = drawer,
@@ -520,7 +524,7 @@ private fun ReaderScreen(vm: ReaderViewModel) {
     if (showInterests) InterestsDialog(vm) { showInterests = false }
     vm.summaryPost?.let { post -> SummarySheet(vm, post) { openInAppBrowser(context, post.link) } }
     manageFeedId?.let { id ->
-        val feed = vm.feeds.firstOrNull { it.id == id }
+        val feed = vm.feeds.firstOrNull { it.id == id } ?: vm.feed(id)
         if (feed == null) manageFeedId = null else ManageFeedDialog(vm, feed) { manageFeedId = null }
     }
 }
@@ -547,6 +551,7 @@ private fun TabBar(tab: Int, onTab: (Int) -> Unit) {
 @Composable
 private fun HnTab(
     vm: ReaderViewModel, snackbar: SnackbarHostState, tabs: @Composable () -> Unit, listState: androidx.compose.foundation.lazy.LazyListState,
+    onManage: () -> Unit,
     onOpen: (Post) -> Unit, onComments: (Post) -> Unit, onShare: (Post) -> Unit,
 ) {
     // when the tab is opened and when the app comes back to it: reloads what is older than 5 minutes
@@ -574,6 +579,15 @@ private fun HnTab(
                         color = if (failing && !vm.hnChecking) MaterialTheme.colorScheme.error
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }, actions = {
+                // the front page is not in the feed list: its name and "Unsubscribe" are reached from here
+                if (info != null) {
+                    var menuOpen by remember { mutableStateOf(false) }
+                    IconButton(onClick = { menuOpen = true }) { Icon(Icons.Filled.MoreVert, contentDescription = "More") }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(text = { Text("Unsubscribe…") }, onClick = { menuOpen = false; onManage() })
+                    }
                 }
             })
         },
@@ -775,9 +789,13 @@ private fun SummarySheet(vm: ReaderViewModel, post: Post, onOpen: () -> Boolean)
                 if (error != null) TextButton(onClick = { vm.summarise(post) }) { Text("Try again") }
                 if (text != null) TextButton(onClick = {
                     val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-                    clipboard?.setPrimaryClip(
-                        android.content.ClipData.newPlainText("Summary", post.title + "\n\n" + text + "\n\n" + post.link),
-                    )
+                    runCatching {               // some phones throw here when the clipboard is busy
+                        clipboard?.setPrimaryClip(
+                            android.content.ClipData.newPlainText(
+                                "Summary", post.title + "\n\n" + text + "\n\n" + post.link,
+                            ),
+                        )
+                    }
                     // Android 13+ shows its own "copied" note
                     if (android.os.Build.VERSION.SDK_INT < 33) {
                         android.widget.Toast.makeText(context, "Summary copied", android.widget.Toast.LENGTH_SHORT).show()

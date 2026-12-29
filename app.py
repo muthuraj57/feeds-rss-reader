@@ -1445,7 +1445,7 @@ def poll_hn(db, feed, alive=lambda: None):
         if len(ids) < HN_FRONT // 3:        # the real list has hundreds: this is a glitch, keep the stored page
             raise FetchError("Hacker News API: the front page is empty")
         give_up = time.time() + HN_POLL_DEADLINE
-        stories, failed = [], 0
+        stories, failed, errors = [], 0, 0
         for sid in ids:
             alive()
             try:
@@ -1457,7 +1457,9 @@ def poll_hn(db, feed, alive=lambda: None):
                 failed += 1
                 stories.append((sid, False))
                 # a page with holes is still the page; one that is mostly holes is a failed reading
-                if (failed > HN_FRONT // 3 or e.retry_after or re.search(r"HTTP (429|5\d\d)", str(e))
+                # (one server error is a hole too; a second one, or "too many requests", ends the reading)
+                errors += 1 if re.search(r"HTTP 5\d\d", str(e)) else 0
+                if (failed > HN_FRONT // 3 or e.retry_after or errors > 1 or re.search(r"HTTP 429", str(e))
                         or (e.network and not internet_up())):
                     raise
         if sum(1 for _, st in stories if st is not None) < len(ids) // 2:
@@ -1485,8 +1487,8 @@ class Fetcher(threading.Thread):
         # the front page was an RSS feed in earlier versions: its first API reading should not wait for the old
         # schedule or an old failure's backoff
         front = hn_feed_id(db)
-        if front and not db.q("SELECT 1 FROM posts WHERE feed_id=? AND hn_id IS NOT NULL LIMIT 1", (front,)):
-            db.run("UPDATE feeds SET next_fetch=0, fails=0 WHERE id=?", (front,))
+        if front > 0 and not db.q("SELECT 1 FROM posts WHERE feed_id=? AND hn_id IS NOT NULL LIMIT 1", (front,)):
+            db.run("UPDATE feeds SET next_fetch=0, fails=0, last_error=NULL WHERE id=?", (front,))
         self.last_cycle = 0
         self.recent = {}            # feed id -> time of our last attempt (guard if the database can't be written)
         self.host_block = {}        # site -> time until which it is left alone (it answered 429)
@@ -2131,6 +2133,8 @@ class Api:
             raise ApiError(422, "that address is not an RSS/Atom feed (%s)" % str(e)[:120])
         if self.db.q("SELECT 1 FROM feeds WHERE url=?", (url,)):
             raise ApiError(409, "already subscribed")
+        if hn_front_url(url) and hn_feed_id(self.db) > 0:      # the same page under another address
+            raise ApiError(409, "already subscribed")
         if not title:
             title = feed_title(data) or urllib.parse.urlsplit(url).hostname or url
         now = int(time.time())
@@ -2143,7 +2147,8 @@ class Api:
         except sqlite3.IntegrityError:
             raise ApiError(409, "already subscribed")
         feed = self.db.q("SELECT * FROM feeds WHERE url=?", (url,))[0]
-        store_items(self.db, feed, items, now)
+        if not hn_front_url(url):       # the front page's stories come from the API, not from these items
+            store_items(self.db, feed, items, now)
         self.db.run("UPDATE feeds SET etag=?, last_modified=?, last_fetch=?, last_ok=?, fetched_once=1 WHERE id=?",
                     (etag, last_mod, now, now, feed["id"]))
         log("feed added: %d %s (%s), %d items" % (feed["id"], title, host, len(items)))

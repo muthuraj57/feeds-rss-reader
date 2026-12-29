@@ -320,6 +320,8 @@ fun HnScreen(id: Long, title: String, link: String?, onOpen: (String) -> Unit, o
                 val isFolded = c.id in folded
                 val bar = DepthColors[c.depth % DepthColors.size]
                 val step = minOf(c.depth, 10) * 12
+                // folding and unfolding: replies fade and the comments below slide, instead of jumping
+                Column(Modifier.animateItem()) {
                 if (c.depth == 0) HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 Column(
                     Modifier.fillMaxWidth()
@@ -345,10 +347,17 @@ fun HnScreen(id: Long, title: String, link: String?, onOpen: (String) -> Unit, o
                             maxLines = 1,
                         )
                     }
-                    if (!isFolded) Text(
-                        remember(c) { commentText(c.html, linkStyles, openLink) },
-                        style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 3.dp),
-                    )
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = !isFolded,
+                        enter = androidx.compose.animation.expandVertically() + androidx.compose.animation.fadeIn(),
+                        exit = androidx.compose.animation.shrinkVertically() + androidx.compose.animation.fadeOut(),
+                    ) {
+                        Text(
+                            remember(c) { commentText(c.html, linkStyles, openLink) },
+                            style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 3.dp),
+                        )
+                    }
+                }
                 }
             }
         }

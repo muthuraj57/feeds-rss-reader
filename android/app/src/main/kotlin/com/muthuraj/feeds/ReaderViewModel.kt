@@ -62,6 +62,8 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
     var hnSupported by mutableStateOf<Boolean?>(null); private set
     /** Stand-in for the Hacker News feed (it is not in [feeds]), so its posts keep their look in the picks. */
     private var hnFeed by mutableStateOf<Feed?>(null)
+    /** Set when the screen should move to a tab ("feeds" or "hn"); the screen clears it. */
+    var showTab by mutableStateOf<String?>(null)
     private var hnGeneration = 0
     private var hnLoadedAt = 0L
     private var hnBusy = false                          // a front-page request (or the wait for a new reading) runs
@@ -198,7 +200,8 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                 hnLoading = false
                 val info = page.info ?: return@launch
                 if (page.now - info.polled <= 5 * 60) return@launch
-                val queued = try {
+                // never read yet (just subscribed, or a new server): its first reading is already on the way
+                val queued = if (info.polled <= 0 && info.fails == 0) 1 else try {
                     io { api.refresh(info.feedId) }
                 } catch (e: ApiException) {
                     0                       // the list is on screen; the next load asks again
@@ -333,6 +336,7 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
                     day == java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
                 ) {
                     settings.lastDigestDay = day
+                    showTab = "feeds"           // the picks are there, also when the app was left on Hacker News
                     select(Selection.Picks)
                     return@launch
                 }
@@ -693,18 +697,33 @@ class ReaderViewModel(app: Application) : AndroidViewModel(app) {
     fun addFeed(url: String) = action("add") {
         val feed = io { api.addFeed(url.trim()) }
         say("Subscribed to ${feed.title}")
-        select(Selection.OneFeed(feed.id))
+        if (isHnFront(feed.url)) {
+            // the front page is not a feed in the list: it has its own tab
+            showTab = "hn"
+            reload()
+            loadHn()
+        } else select(Selection.OneFeed(feed.id))
     }
 
     fun renameFeed(id: Long, title: String) = action("rename") {
         io { api.renameFeed(id, title.trim()) }
         feeds = feeds.map { if (it.id == id) it.copy(title = title.trim()) else it }
         countsEpoch++           // an older feed list still on its way must not bring the old name back
+        if (id == hnFeed?.id) loadHn()      // that one is not in the list: its name comes with the front page
+    }
+
+    private fun isHnFront(url: String): Boolean = try {
+        val u = java.net.URI(url)
+        u.host?.lowercase() == "news.ycombinator.com" && (u.path ?: "").trimEnd('/') in setOf("", "/rss", "/news")
+    } catch (e: Exception) {
+        false
     }
 
     fun deleteFeed(id: Long) = action("delete") {
+        val wasHn = id == hnFeed?.id
         io { api.deleteFeed(id) }
         if (selection == Selection.OneFeed(id)) select(Selection.All) else reload()
+        if (wasHn) loadHn()
     }
 
     fun saveSettings(home: String, away: String, key: String, cfId: String, cfSecret: String) = action("settings") {
